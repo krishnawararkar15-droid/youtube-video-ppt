@@ -3,6 +3,7 @@ from flask import Flask, render_template_string, request, jsonify
 from urllib.parse import urlparse, parse_qs, unquote
 import ipaddress
 import json
+import os
 import re
 import socket
 import requests
@@ -327,64 +328,201 @@ def resolve_redirect_url(url: str, max_hops: int = 4, timeout: float = 2.2):
     return current, content_type
 
 
+def parse_iso_duration(iso_str: str) -> int:
+    """Convert ISO 8601 duration (e.g. PT1H48M55S) to total seconds."""
+    if not iso_str:
+        return 0
+    m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso_str.strip())
+    if not m:
+        return 0
+    h, mi, s = (int(g) if g else 0 for g in m.groups())
+    return h * 3600 + mi * 60 + s
+
+
+def _find_key_recursive(obj, target_key: str, out: list, max_hits: int = 3):
+    if len(out) >= max_hits:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == target_key:
+                out.append(v)
+                if len(out) >= max_hits:
+                    return
+            else:
+                _find_key_recursive(v, target_key, out, max_hits)
+    elif isinstance(obj, list):
+        for item in obj:
+            _find_key_recursive(item, target_key, out, max_hits)
+
+
+def _expand_attributed_description(ad: dict) -> str:
+    """
+    Reconstruct full untruncated URLs in YouTube's attributedDescription
+    using commandRuns (which hold the real URL inside urlEndpoint.url?q=...).
+    """
+    if not isinstance(ad, dict):
+        return ""
+    content = ad.get("content") or ""
+    if not content:
+        return ""
+    runs = ad.get("commandRuns") or []
+    replacements = []
+    for cr in runs:
+        start = cr.get("startIndex")
+        length = cr.get("length")
+        if start is None or not length:
+            continue
+        raw_url = (
+            (((cr.get("onTap") or {}).get("innertubeCommand") or {}).get("urlEndpoint") or {}).get("url")
+            or ""
+        )
+        if not raw_url:
+            continue
+        # Unwrap youtube.com/redirect?q=<REAL_URL>
+        if "youtube.com/redirect" in raw_url:
+            qs = parse_qs(urlparse(raw_url).query)
+            if qs.get("q"):
+                raw_url = qs["q"][0]
+        if raw_url.startswith(("http://", "https://")):
+            replacements.append((int(start), int(start) + int(length), raw_url))
+
+    # Apply replacements from end to start so character offsets stay valid
+    # (YouTube offsets can be UTF-16 code units; guard with slice check)
+    try:
+        utf16 = content.encode("utf-16-le")
+        for s_idx, e_idx, full_url in sorted(replacements, key=lambda x: x[0], reverse=True):
+            byte_s, byte_e = s_idx * 2, e_idx * 2
+            if 0 <= byte_s < byte_e <= len(utf16):
+                orig_slice = utf16[byte_s:byte_e].decode("utf-16-le", errors="ignore")
+                if orig_slice.startswith("http") or "..." in orig_slice or "…" in orig_slice or "." in orig_slice:
+                    utf16 = utf16[:byte_s] + full_url.encode("utf-16-le") + utf16[byte_e:]
+        return utf16.decode("utf-16-le", errors="replace")
+    except Exception:
+        return content
+
+
+def _extract_from_next_json(data: dict, vid: str):
+    """Extract title, author, and full description from an Innertube /next payload."""
+    owners = []
+    _find_key_recursive(data, "videoSecondaryInfoRenderer", owners, max_hits=1)
+    if not owners:
+        return None
+    sec = owners[0]
+    ad = sec.get("attributedDescription") or {}
+    desc = _expand_attributed_description(ad)
+    if not desc:
+        return None
+
+    owner_runs = (((sec.get("owner") or {}).get("videoOwnerRenderer") or {}).get("title") or {}).get("runs") or []
+    author = "".join(x.get("text", "") for x in owner_runs)
+
+    primaries = []
+    _find_key_recursive(data, "videoPrimaryInfoRenderer", primaries, max_hits=1)
+    title = ""
+    if primaries:
+        t_runs = (primaries[0].get("title") or {}).get("runs") or []
+        title = "".join(x.get("text", "") for x in t_runs)
+
+    return {
+        "video_id": vid,
+        "title": title or f"YouTube Video ({vid})",
+        "author": author,
+        "duration_seconds": 0,
+        "duration": "",
+        "view_count": None,
+        "description": desc,
+        "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        "watch_url": f"https://www.youtube.com/watch?v={vid}",
+        "source": "innertube_next",
+        "description_unavailable": False,
+    }
+
+
 def fetch_youtube_metadata(vid: str):
     """
     Fetch title, author, duration, description, and thumbnail from YouTube.
-    Tries Innertube Player API first (fast JSON), then Watch Page HTML, then oEmbed.
+    Strategy order:
+      1. Official YouTube Data API v3 (if YOUTUBE_API_KEY env var is set) — 100% reliable on Vercel
+      2. Innertube /player (WEB, then MWEB)
+      3. Innertube /next (parses attributedDescription + commandRuns for full URLs)
+      4. Watch page HTML (ytInitialPlayerResponse / ytInitialData)
+      5. oEmbed fallback (marks description_unavailable=True so UI never misleads)
     """
-    # Strategy 1: Innertube Player API (lightweight JSON)
-    try:
-        payload = {
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20240726.00.00",
-                    "hl": "en",
-                    "gl": "US",
-                }
-            },
-            "videoId": vid,
-        }
-        r = requests.post(
-            "https://www.youtube.com/youtubei/v1/player",
-            json=payload,
-            headers=HTTP_HEADERS,
-            timeout=6,
-        )
-        if r.status_code == 200:
-            data = r.json()
-            vd = data.get("videoDetails") or {}
-            if vd.get("title"):
-                thumbs = (vd.get("thumbnail") or {}).get("thumbnails") or []
-                thumb = thumbs[-1]["url"] if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
-                return {
-                    "video_id": vid,
-                    "title": vd.get("title", ""),
-                    "author": vd.get("author", ""),
-                    "duration_seconds": int(vd.get("lengthSeconds") or 0),
-                    "duration": format_duration(vd.get("lengthSeconds")),
-                    "view_count": vd.get("viewCount"),
-                    "description": vd.get("shortDescription", "") or "",
-                    "thumbnail": thumb,
-                    "watch_url": f"https://www.youtube.com/watch?v={vid}",
-                    "source": "innertube",
-                }
-    except Exception:
-        pass
+    attempts = []
 
-    # Strategy 2: Watch page HTML scraping ytInitialPlayerResponse
-    try:
-        r = requests.get(
-            f"https://www.youtube.com/watch?v={vid}",
-            headers=HTTP_HEADERS,
-            timeout=7,
-        )
-        if r.status_code == 200:
-            m = re.search(r"ytInitialPlayerResponse\s*=\s*(\{.+?\});", r.text)
-            if m:
-                data = json.loads(m.group(1))
+    # Strategy 1: Official YouTube Data API v3
+    api_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    if api_key:
+        try:
+            r = requests.get(
+                "https://www.googleapis.com/youtube/v3/videos",
+                params={
+                    "part": "snippet,contentDetails",
+                    "id": vid,
+                    "key": api_key,
+                },
+                timeout=5,
+            )
+            if r.status_code == 200:
+                items = r.json().get("items") or []
+                if items:
+                    snip = items[0].get("snippet") or {}
+                    cd = items[0].get("contentDetails") or {}
+                    thumbs = snip.get("thumbnails") or {}
+                    thumb = (
+                        (thumbs.get("maxres") or thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url")
+                        or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                    )
+                    dur_sec = parse_iso_duration(cd.get("duration", ""))
+                    return {
+                        "video_id": vid,
+                        "title": snip.get("title", ""),
+                        "author": snip.get("channelTitle", ""),
+                        "duration_seconds": dur_sec,
+                        "duration": format_duration(dur_sec),
+                        "view_count": None,
+                        "description": snip.get("description", "") or "",
+                        "thumbnail": thumb,
+                        "watch_url": f"https://www.youtube.com/watch?v={vid}",
+                        "source": "youtube_data_api",
+                        "description_unavailable": False,
+                        "attempts": attempts,
+                    }
+                attempts.append("api:empty")
+            else:
+                attempts.append(f"api:{r.status_code}")
+        except Exception as e:
+            attempts.append(f"api:err:{type(e).__name__}")
+
+    # Strategy 2: Innertube Player API (WEB, then MWEB)
+    player_clients = [
+        ("WEB", "2.20241126.01.00", HTTP_HEADERS["User-Agent"]),
+        ("MWEB", "2.20241126.01.00", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"),
+    ]
+    for cname, cver, ua in player_clients:
+        try:
+            payload = {
+                "context": {
+                    "client": {
+                        "clientName": cname,
+                        "clientVersion": cver,
+                        "hl": "en",
+                        "gl": "US",
+                    }
+                },
+                "videoId": vid,
+            }
+            r = requests.post(
+                "https://www.youtube.com/youtubei/v1/player",
+                json=payload,
+                headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"},
+                timeout=4,
+            )
+            if r.status_code == 200:
+                data = r.json()
                 vd = data.get("videoDetails") or {}
-                if vd.get("title"):
+                desc = vd.get("shortDescription") or ""
+                if vd.get("title") and desc:
                     thumbs = (vd.get("thumbnail") or {}).get("thumbnails") or []
                     thumb = thumbs[-1]["url"] if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
                     return {
@@ -394,20 +532,99 @@ def fetch_youtube_metadata(vid: str):
                         "duration_seconds": int(vd.get("lengthSeconds") or 0),
                         "duration": format_duration(vd.get("lengthSeconds")),
                         "view_count": vd.get("viewCount"),
-                        "description": vd.get("shortDescription", "") or "",
+                        "description": desc,
                         "thumbnail": thumb,
                         "watch_url": f"https://www.youtube.com/watch?v={vid}",
-                        "source": "html",
+                        "source": f"innertube_{cname.lower()}",
+                        "description_unavailable": False,
+                        "attempts": attempts,
                     }
-    except Exception:
-        pass
+                pstatus = (data.get("playabilityStatus") or {}).get("status") or "no_desc"
+                attempts.append(f"player_{cname.lower()}:{pstatus}")
+            else:
+                attempts.append(f"player_{cname.lower()}:{r.status_code}")
+        except Exception as e:
+            attempts.append(f"player_{cname.lower()}:err:{type(e).__name__}")
 
-    # Strategy 3: oEmbed fallback (no description available)
+    # Strategy 3: Innertube /next API (different endpoint; often works when /player is gated)
+    try:
+        p_next = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241126.01.00",
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+            "videoId": vid,
+        }
+        r = requests.post(
+            "https://www.youtube.com/youtubei/v1/next",
+            json=p_next,
+            headers=HTTP_HEADERS,
+            timeout=4.5,
+        )
+        if r.status_code == 200:
+            parsed = _extract_from_next_json(r.json(), vid)
+            if parsed:
+                parsed["attempts"] = attempts
+                return parsed
+            attempts.append("next:no_desc")
+        else:
+            attempts.append(f"next:{r.status_code}")
+    except Exception as e:
+        attempts.append(f"next:err:{type(e).__name__}")
+
+    # Strategy 4: Watch page HTML scraping ytInitialPlayerResponse / ytInitialData
+    try:
+        r = requests.get(
+            f"https://www.youtube.com/watch?v={vid}",
+            headers=HTTP_HEADERS,
+            timeout=4.5,
+        )
+        if r.status_code == 200:
+            m = re.search(r"ytInitialPlayerResponse\s*=\s*(\{.+?\});", r.text)
+            if m:
+                data = json.loads(m.group(1))
+                vd = data.get("videoDetails") or {}
+                desc = vd.get("shortDescription") or ""
+                if vd.get("title") and desc:
+                    thumbs = (vd.get("thumbnail") or {}).get("thumbnails") or []
+                    thumb = thumbs[-1]["url"] if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                    return {
+                        "video_id": vid,
+                        "title": vd.get("title", ""),
+                        "author": vd.get("author", ""),
+                        "duration_seconds": int(vd.get("lengthSeconds") or 0),
+                        "duration": format_duration(vd.get("lengthSeconds")),
+                        "view_count": vd.get("viewCount"),
+                        "description": desc,
+                        "thumbnail": thumb,
+                        "watch_url": f"https://www.youtube.com/watch?v={vid}",
+                        "source": "html_player",
+                        "description_unavailable": False,
+                        "attempts": attempts,
+                    }
+            m2 = re.search(r"var\s+ytInitialData\s*=\s*(\{.+?\});", r.text)
+            if m2:
+                parsed = _extract_from_next_json(json.loads(m2.group(1)), vid)
+                if parsed:
+                    parsed["source"] = "html_initial_data"
+                    parsed["attempts"] = attempts
+                    return parsed
+            attempts.append("html:no_desc")
+        else:
+            attempts.append(f"html:{r.status_code}")
+    except Exception as e:
+        attempts.append(f"html:err:{type(e).__name__}")
+
+    # Strategy 5: oEmbed fallback (explicitly marks description_unavailable=True!)
     try:
         r = requests.get(
             "https://www.youtube.com/oembed",
             params={"url": f"https://www.youtube.com/watch?v={vid}", "format": "json"},
-            timeout=4,
+            timeout=3,
         )
         if r.status_code == 200:
             meta = r.json()
@@ -422,9 +639,12 @@ def fetch_youtube_metadata(vid: str):
                 "thumbnail": meta.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
                 "watch_url": f"https://www.youtube.com/watch?v={vid}",
                 "source": "oembed",
+                "description_unavailable": True,
+                "attempts": attempts,
             }
-    except Exception:
-        pass
+        attempts.append(f"oembed:{r.status_code}")
+    except Exception as e:
+        attempts.append(f"oembed:err:{type(e).__name__}")
 
     return None
 
@@ -1694,6 +1914,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             <div class="sample-row">
                 <span>Try an example:</span>
+                <button type="button" class="sample-chip" data-url="https://youtu.be/BhnyTWzIlBA">Ray Optics PDF (Eduniti)</button>
                 <button type="button" class="sample-chip" data-url="https://www.youtube.com/live/xya21B_69Xg">JEE Definite Integration (Vora Classes)</button>
             </div>
         </section>
@@ -1908,7 +2129,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 ? `<span class="duration-badge">${escapeHtml(data.duration)}</span>`
                 : '';
 
-            const notesSection = notes.length > 0
+            const notesSection = data.description_unavailable
+                ? `
+                    <div class="empty-state" style="border-color: var(--amber-border); background: var(--amber-bg);">
+                        <h4 style="color: #fbbf24;">Could not read this video's description from the cloud server</h4>
+                        <p>YouTube temporarily blocked unauthenticated description access from this server's IP — so we could <strong>not</strong> check whether a PDF or Google Drive link is in the description. Add a free <code style="font-family:JetBrains Mono,monospace;font-size:0.8rem">YOUTUBE_API_KEY</code> in Vercel Environment Variables to fix this permanently for every video.</p>
+                        <a href="${escapeHtml(safeUrl(data.watch_url))}" target="_blank" rel="noopener" class="btn-action">
+                            ${iconExternal()} Open video description on YouTube
+                        </a>
+                    </div>
+                `
+                : (notes.length > 0
                 ? `
                     <div class="section-head">
                         <div class="section-title">
@@ -1928,7 +2159,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                             ${iconExternal()} Open video to check comments
                         </a>
                     </div>
-                `;
+                `);
 
             // Build tabs dynamically
             const tabs = [];
