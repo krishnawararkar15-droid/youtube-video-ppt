@@ -83,6 +83,8 @@ def export_pptx(
         tf.text = note_text
 
     prs.save(str(output_pptx_path))
+    if len(prs.slides) == 0:
+        raise ValueError("None of the specified slide images exist on disk.")
     return output_pptx_path
 
 def export_timestamps_csv(

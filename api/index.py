@@ -1,8 +1,6 @@
 from flask import Flask, render_template_string, request, jsonify
-import sys
-import os
 import re
-from pathlib import Path
+import requests
 
 app = Flask(__name__)
 application = app
@@ -212,9 +210,10 @@ HTML_TEMPLATE = """
             .then(res => res.json())
             .then(data => {
                 if (data.status === 'ok') {
-                    statusText.innerHTML = "<strong>Validated:</strong> " + data.title + " (" + data.duration + "). Ready for processing.";
+                    const author = data.author ? " by " + data.author : "";
+                    statusText.innerHTML = "<strong>Validated:</strong> " + data.title + author + " (" + data.note + ")";
                 } else {
-                    statusText.innerText = "Notice: " + (data.message || "Video ready for local/cloud processing.");
+                    statusText.innerText = "Error: " + (data.message || "Invalid YouTube URL.");
                 }
             })
             .catch(err => {
@@ -226,24 +225,49 @@ HTML_TEMPLATE = """
 </html>
 """
 
+def _extract_yt_id(url: str):
+    patterns = [
+        r'(?:youtube\.com/watch\?(?:.*&)?v=)([0-9A-Za-z_-]{11})(?=[&#?]|$)',
+        r'(?:youtu\.be/)([0-9A-Za-z_-]{11})(?=[&#?/]|$)',
+        r'(?:youtube\.com/(?:embed|shorts|live|v)/)([0-9A-Za-z_-]{11})(?=[&#?/]|$)',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, url, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return None
+
 def check_video():
     data = request.get_json(silent=True) or {}
-    url = data.get("url", "")
+    url = data.get("url", "").strip()
     if not url:
         return jsonify({"status": "error", "message": "No URL provided"}), 400
-    
-    is_yt = bool(re.search(r'(youtube\.com|youtu\.be)', url, re.IGNORECASE))
-    if not is_yt:
-        return jsonify({"status": "error", "message": "Please provide a valid YouTube URL"}), 400
 
-    match = re.search(r'(?:v=|\/|youtu\.be\/)([0-9A-Za-z_-]{11})', url)
-    yt_id = match.group(1) if match else "video"
+    yt_id = _extract_yt_id(url)
+    if not yt_id:
+        return jsonify({"status": "error", "message": "Please provide a valid YouTube video URL"}), 400
+
+    title = f"YouTube Video ({yt_id})"
+    author = None
+    try:
+        resp = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": f"https://www.youtube.com/watch?v={yt_id}", "format": "json"},
+            timeout=5,
+        )
+        if resp.status_code == 200:
+            meta = resp.json()
+            title = meta.get("title") or title
+            author = meta.get("author_name")
+    except Exception:
+        pass
 
     return jsonify({
         "status": "ok",
         "video_id": yt_id,
-        "title": f"YouTube Lecture ({yt_id})",
-        "duration": "Validated stream source"
+        "title": title,
+        "author": author,
+        "note": "To extract slides into PDF/PPTX, run SlideGrab locally (slidegrab.py or streamlit_app.py)."
     })
 
 # Catch-all routing: never returns 404 regardless of Vercel rewrites or paths

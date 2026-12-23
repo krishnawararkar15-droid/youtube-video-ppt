@@ -18,6 +18,8 @@ def detect_slide_region(
         raise ValueError(f"Could not open video file: {video_path}")
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if fps <= 0:
+        fps = 30.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     duration = total_frames / fps
 
@@ -28,7 +30,7 @@ def detect_slide_region(
     frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     default_crop = (0, 0, frame_w, frame_h)
 
-    if total_frames <= 0 or sample_count <= 0:
+    if total_frames <= 0 or sample_count <= 0 or frame_w <= 0 or frame_h <= 0:
         cap.release()
         return default_crop
 
@@ -48,8 +50,14 @@ def detect_slide_region(
         return default_crop
 
     # 1. Detect border letterboxing by analyzing average row/column intensity and variance
-    # Convert frames to grayscale
-    gray_frames = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in sampled_frames]
+    # Convert frames to grayscale (keep only frames matching expected dimensions)
+    gray_frames = [
+        cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+        for f in sampled_frames
+        if f.shape[0] == frame_h and f.shape[1] == frame_w
+    ]
+    if len(gray_frames) < 3:
+        return default_crop
     
     # Calculate temporal mean and standard deviation
     stack = np.stack(gray_frames, axis=0) # Shape: (N, H, W)

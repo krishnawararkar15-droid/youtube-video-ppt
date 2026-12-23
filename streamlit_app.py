@@ -172,7 +172,7 @@ if start_scan_btn:
 
             try:
                 def dl_callback(pct, msg):
-                    progress_bar.progress(pct / 100.0)
+                    progress_bar.progress(max(0.0, min(1.0, pct / 100.0)))
                     time_metric.metric("Download", f"{pct:.1f}%")
 
                 video_path, title, yt_id = get_video_source(
@@ -200,7 +200,7 @@ if start_scan_btn:
                 st.info("Step 2/2: Extracting unique slides from video...")
                 
                 def scan_callback(pct, slide_cnt, curr_sec, latest_frame):
-                    progress_bar.progress(min(1.0, pct / 100.0))
+                    progress_bar.progress(max(0.0, min(1.0, pct / 100.0)))
                     time_metric.metric("Video Time", format_timestamp(curr_sec))
                     slides_metric.metric("Slides Found", str(slide_cnt))
                     speed_metric.metric("Progress", f"{pct:.1f}%")
@@ -248,14 +248,19 @@ if st.session_state.get("slides") and st.session_state.get("slides_dir"):
                         img = Image.open(img_path)
                         st.image(img, use_container_width=True)
                     time_str = format_timestamp(rec.timestamp_sec)
-                    del_check = st.checkbox(f"Delete #{rec.index} ({time_str})", key=f"del_{rec.index}")
+                    del_check = st.checkbox(f"Delete #{rec.index} ({time_str})", key=f"del_{rec.image_filename}")
                     if del_check:
-                        to_delete.append(rec)
+                        to_delete.append(rec.image_filename)
 
     if to_delete:
         if st.button("🗑️ Delete Selected Slides", type="secondary"):
-            st.session_state.slides = [s for s in slides if s not in to_delete]
-            st.experimental_rerun()
+            delete_set = set(to_delete)
+            st.session_state.slides = [s for s in slides if s.image_filename not in delete_set]
+            st.session_state.export_signature = None
+            if hasattr(st, "rerun"):
+                st.rerun()
+            else:
+                st.experimental_rerun()
 
     # Export Buttons
     st.markdown("### 📥 Generate & Download Artifacts")
@@ -266,12 +271,15 @@ if st.session_state.get("slides") and st.session_state.get("slides_dir"):
     pptx_path = out_dir / "output.pptx"
     csv_path = out_dir / "timestamps.csv"
 
-    # Always generate fresh exports when requested
+    # Regenerate exports only when the slide list or video ID changes
+    current_sig = (tuple(s.image_filename for s in st.session_state.slides), st.session_state.yt_id)
     slide_images = [slides_dir / s.image_filename for s in st.session_state.slides]
     try:
-        export_pdf(slide_images, pdf_path)
-        export_pptx(st.session_state.slides, slides_dir, pptx_path, youtube_id=st.session_state.yt_id)
-        export_timestamps_csv(st.session_state.slides, csv_path, youtube_id=st.session_state.yt_id)
+        if st.session_state.get("export_signature") != current_sig or not (pdf_path.is_file() and pptx_path.is_file() and csv_path.is_file()):
+            export_pdf(slide_images, pdf_path)
+            export_pptx(st.session_state.slides, slides_dir, pptx_path, youtube_id=st.session_state.yt_id)
+            export_timestamps_csv(st.session_state.slides, csv_path, youtube_id=st.session_state.yt_id)
+            st.session_state.export_signature = current_sig
 
         with export_col1:
             if pdf_path.is_file():

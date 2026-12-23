@@ -25,9 +25,17 @@ def is_youtube_url(source: str) -> bool:
     return bool(re.search(r'(youtube\.com|youtu\.be)', source, re.IGNORECASE))
 
 def extract_youtube_id(url: str) -> Optional[str]:
-    """Extract 11-char YouTube video ID."""
-    match = re.search(r'(?:v=|\/|youtu\.be\/)([0-9A-Za-z_-]{11})', url)
-    return match.group(1) if match else None
+    """Extract 11-char YouTube video ID from standard YouTube URL formats."""
+    patterns = [
+        r'(?:youtube\.com/watch\?(?:.*&)?v=)([0-9A-Za-z_-]{11})(?=[&#?]|$)',
+        r'(?:youtu\.be/)([0-9A-Za-z_-]{11})(?=[&#?/]|$)',
+        r'(?:youtube\.com/(?:embed|shorts|live|v)/)([0-9A-Za-z_-]{11})(?=[&#?/]|$)',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, url, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return None
 
 def get_video_source(
     source: str,
@@ -57,10 +65,12 @@ def get_video_source(
     yt_id = extract_youtube_id(source)
     file_prefix = yt_id if yt_id else hashlib.md5(source.encode()).hexdigest()[:12]
     
-    # Check cache first
-    existing = list(cache_dir.glob(f"{file_prefix}_*.mp4"))
-    if not existing:
-        existing = list(cache_dir.glob(f"{file_prefix}.mp4"))
+    # Check cache first (support mp4, webm, mkv)
+    video_exts = {".mp4", ".webm", ".mkv", ".mov"}
+    existing = [
+        p for p in list(cache_dir.glob(f"{file_prefix}_*.*")) + list(cache_dir.glob(f"{file_prefix}.*"))
+        if p.suffix.lower() in video_exts and p.is_file()
+    ]
     
     if existing:
         cached_file = existing[0]
@@ -115,14 +125,22 @@ def get_video_source(
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(source, download=True)
+            if not info:
+                raise RuntimeError("yt-dlp did not return video metadata.")
             video_title = info.get('title', file_prefix)
-            # Find the actual downloaded file on disk
-            downloaded_files = list(cache_dir.glob(f"{file_prefix}_*.*"))
-            if downloaded_files:
-                target_file = downloaded_files[0]
+            prepared = Path(ydl.prepare_filename(info))
+            if prepared.is_file():
+                target_file = prepared
             else:
-                target_file = cache_dir / f"{file_prefix}.mp4"
-            
+                downloaded_files = [
+                    p for p in cache_dir.glob(f"{file_prefix}_*.*")
+                    if p.suffix.lower() in video_exts and p.is_file()
+                ]
+                if downloaded_files:
+                    target_file = downloaded_files[0]
+                else:
+                    raise RuntimeError(f"Download finished but output file was not found in {cache_dir}")
+
             return target_file.resolve(), video_title, yt_id
     except yt_dlp.utils.DownloadError as e:
         err_msg = str(e)

@@ -43,8 +43,8 @@ python -m venv .venv
 # macOS / Linux:
 source .venv/bin/activate
 
-# Install requirements
-pip install -r requirements.txt
+# Install full requirements (CLI, Streamlit UI, OpenCV video pipeline)
+pip install -r requirements-full.txt
 ```
 
 ---
@@ -67,7 +67,7 @@ This repository is configured for Vercel with `vercel.json` and a root `app.py` 
 - Connect your GitHub repository (`youtube-video-ppt`) on [Vercel](https://vercel.com).
 - Click **Deploy**. Vercel will automatically build and host the SlideGrab web app.
 
-> **Note on Vercel**: Serverless functions on Vercel have a 10-second timeout. For processing 3+ hour video lectures in the cloud without local execution, use **Streamlit Community Cloud** below.
+> **Note on Vercel**: `requirements.txt` is intentionally slimmed down for Vercel's serverless bundle limits, so the Vercel deployment (`api/index.py`) only validates YouTube URLs and fetches basic video metadata via oEmbed. It does **not** run full video slide extraction. Use the local CLI (`slidegrab.py`) or **Streamlit Community Cloud** with `requirements-full.txt` for actual slide extraction.
 
 ### 2. Streamlit Community Cloud (100% Free, Persistent Compute)
 - Go to [share.streamlit.io](https://share.streamlit.io/).

@@ -39,11 +39,14 @@ def compute_phash(gray_img: np.ndarray) -> imagehash.ImageHash:
 def is_junk_frame(
     frame: np.ndarray,
     config: SlideGrabConfig,
-    face_cascade: cv2.CascadeClassifier = FACE_CASCADE
+    face_cascade: Optional[cv2.CascadeClassifier] = FACE_CASCADE
 ) -> bool:
     """
     Determines if a frame is junk (pure black/white, blurred transition, or full-screen face).
     """
+    if frame is None or frame.size == 0:
+        return True
+
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     mean_val = np.mean(gray)
     std_val = np.std(gray)
@@ -61,10 +64,13 @@ def is_junk_frame(
     # 3. Full-screen face detection (teacher talking to camera instead of slides)
     if config.filter_faces and face_cascade is not None and not face_cascade.empty():
         h, w = gray.shape
+        if w <= 0 or h <= 0:
+            return True
         total_area = w * h
         # Quick resize for speed
         scale = 320.0 / w
-        small_gray = cv2.resize(gray, (320, int(h * scale)))
+        resized_h = max(1, int(h * scale))
+        small_gray = cv2.resize(gray, (320, resized_h))
         faces = face_cascade.detectMultiScale(small_gray, scaleFactor=1.15, minNeighbors=4, minSize=(40, 40))
         for (fx, fy, fw, fh) in faces:
             # Scale face back to original dimensions
@@ -77,26 +83,38 @@ def is_junk_frame(
 def is_additive_buildup(prev_small_gray: np.ndarray, curr_small_gray: np.ndarray, threshold: float = 0.88) -> bool:
     """
     Detects if curr frame contains prev frame with additive content (e.g. bullet builds, live writing).
-    Both inputs must be grayscale uint8 images of identical dimensions (e.g. 320x180).
+    Both inputs must be 2D grayscale uint8 images of identical dimensions (e.g. 320x180).
     """
+    if prev_small_gray.shape != curr_small_gray.shape:
+        return False
+
     # Compute absolute difference
     abs_diff = cv2.absdiff(prev_small_gray, curr_small_gray)
     changed_pixels = np.count_nonzero(abs_diff > 25)
     total_pixels = prev_small_gray.size
+    if total_pixels == 0:
+        return False
     change_ratio = changed_pixels / total_pixels
 
     # In a build-up, 0.5% to 40% of the slide changes with new content added
     if not (0.005 <= change_ratio <= 0.40):
         return False
 
-    # Check that previous content is largely preserved in unchanged regions
+    # Compute 2D SSIM map to preserve spatial structure, then average over unchanged regions
     unchanged_mask = abs_diff <= 25
-    prev_unchanged = prev_small_gray[unchanged_mask]
-    curr_unchanged = curr_small_gray[unchanged_mask]
-    if len(prev_unchanged) == 0:
+    if not np.any(unchanged_mask):
         return False
 
-    unchanged_ssim = ssim(prev_unchanged, curr_unchanged)
+    min_dim = min(prev_small_gray.shape[:2])
+    win_size = min(7, min_dim if min_dim % 2 == 1 else max(3, min_dim - 1))
+    _, ssim_map = ssim(
+        prev_small_gray,
+        curr_small_gray,
+        data_range=255,
+        win_size=win_size,
+        full=True,
+    )
+    unchanged_ssim = float(np.mean(ssim_map[unchanged_mask]))
     return unchanged_ssim >= threshold
 
 def process_video_stream(
@@ -179,7 +197,9 @@ def process_video_stream(
     candidate_stable_count: int = 0
 
     curr_frame_idx = int(start_sec * fps)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, curr_frame_idx)
+    curr_sec = start_sec
+    if curr_frame_idx > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, curr_frame_idx)
 
     last_checkpoint_time = time.time()
     slide_counter = len(saved_slides)
@@ -219,7 +239,7 @@ def process_video_stream(
 
                 # 1. Compare with current candidate stability buffer
                 if candidate_small_gray is not None:
-                    cand_ssim = ssim(candidate_small_gray, small_gray)
+                    cand_ssim = ssim(candidate_small_gray, small_gray, data_range=255)
                     # If frame matches candidate, it is remaining stable
                     if cand_ssim >= config.ssim_threshold:
                         candidate_stable_count += 1
@@ -230,17 +250,18 @@ def process_video_stream(
                         # Frame changed while candidate was being evaluated
                         # If candidate was ALREADY stable for stability_frames, commit it now!
                         if candidate_stable_count >= stability_frames:
-                            # Commit candidate
+                            # Use the candidate's own perceptual hash (not the new frame's hash)
+                            cand_phash = compute_phash(candidate_small_gray)
                             slide_counter, accepted = _commit_slide(
                                 candidate_raw_frame, candidate_timestamp, candidate_small_gray,
-                                curr_phash, saved_slides, saved_hashes, config,
+                                cand_phash, saved_slides, saved_hashes, config,
                                 slides_dir, slide_counter, crop_box, last_accepted_small_gray
                             )
                             if accepted:
                                 last_accepted_small_gray = candidate_small_gray
-                                last_accepted_hash = curr_phash
+                                last_accepted_hash = cand_phash
                                 if progress_callback:
-                                    pct = min(100.0, (curr_sec / max_duration) * 100)
+                                    pct = min(100.0, (curr_sec / max_duration) * 100) if max_duration > 0 else 100.0
                                     progress_callback(pct, len(saved_slides), curr_sec, candidate_raw_frame)
 
                         # Reset candidate to current frame
@@ -254,7 +275,7 @@ def process_video_stream(
                     if last_accepted_small_gray is None:
                         is_new = True
                     else:
-                        sim = ssim(last_accepted_small_gray, small_gray)
+                        sim = ssim(last_accepted_small_gray, small_gray, data_range=255)
                         if sim < config.ssim_threshold:
                             is_new = True
 
@@ -266,7 +287,7 @@ def process_video_stream(
 
                 # Periodic callback for progress update
                 if progress_callback and (curr_frame_idx % (frame_step * 5) == 0):
-                    pct = min(100.0, (curr_sec / max_duration) * 100)
+                    pct = min(100.0, (curr_sec / max_duration) * 100) if max_duration > 0 else 100.0
                     progress_callback(pct, len(saved_slides), curr_sec, None)
 
                 # Periodic Checkpoint
